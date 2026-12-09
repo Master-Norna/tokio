@@ -563,6 +563,37 @@ fn edge_triggered_host_is_told_of_events_a_turn_left() {
     assert_eq!(el.next_sleep(), None);
 }
 
+/// An edge-triggered host that waits on what `next_sleep` reports takes the
+/// reactor's edge with that wait: the tick that follows must turn the driver,
+/// even though a zero-task tick left tasks ready.
+#[cfg(target_os = "linux")]
+#[test]
+fn edge_arriving_after_tick_zero_is_not_lost() {
+    use std::io::Write;
+
+    let mut el = event_loop();
+    let (task, mut peer) = reader(&el);
+    el.drain();
+
+    let queued = el.handle().spawn(async {});
+    assert_eq!(el.tick(0), 0);
+    assert_eq!(el.next_sleep(), ZERO);
+
+    // The host waits on the descriptor with that timeout, and the edge
+    // arrives while it does.
+    let host = EdgeHost::new(&el);
+    assert!(!host.wait(Duration::ZERO));
+    peer.write_all(b"x").unwrap();
+    assert!(host.wait(Duration::from_secs(10)));
+
+    el.tick(64);
+    assert!(queued.is_finished());
+    assert!(
+        task.is_finished(),
+        "the host took the edge, so this tick must turn the driver"
+    );
+}
+
 #[test]
 fn tick_zero_turns_the_driver_with_ready_work() {
     let mut el = event_loop();

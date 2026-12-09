@@ -20,6 +20,7 @@
 //!
 //! [`on_work_available`]: crate::runtime::Builder::on_work_available
 
+use crate::loom::sync::atomic::AtomicBool;
 use crate::runtime::local_runtime::LocalRuntime;
 use crate::runtime::scheduler::current_thread::CurrentThread;
 use crate::runtime::{context, EnterGuard, Handle, Runtime};
@@ -28,9 +29,9 @@ use crate::util::rand::RngSeed;
 use crate::util::trace::SpawnMeta;
 
 use std::future::Future;
-use std::mem;
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 // Under JSPI a zero-duration park yields to the host by suspending, but a
@@ -199,8 +200,9 @@ struct Core<R> {
     local_ready: bool,
     /// Whether the last turn was of the driver alone, in a park or a
     /// zero-task tick, and left tasks ready: the tick that runs them does
-    /// not turn the driver again.
-    driver_fresh: bool,
+    /// not turn the driver again. The host may wait in between, and its
+    /// wait takes the reactor's edge with it, so `next_sleep` clears this.
+    driver_fresh: AtomicBool,
     /// The random number generator's state between turns.
     rng_seed: RngSeed,
 }
@@ -237,7 +239,7 @@ impl<R: Scheduler> Core<R> {
         Core {
             runtime,
             local_ready: false,
-            driver_fresh: false,
+            driver_fresh: AtomicBool::new(false),
             rng_seed,
         }
     }
@@ -250,7 +252,7 @@ impl<R: Scheduler> Core<R> {
         let runtime = &self.runtime;
         let handle = runtime.handle();
         // A zero-task tick is for the driver's turn, so it always takes it.
-        let driver_fresh = mem::take(&mut self.driver_fresh);
+        let driver_fresh = self.driver_fresh.swap(false, Relaxed);
         let poll = max_tasks == 0 || !driver_fresh;
         let (ran, local_ready) = host_turn(|| {
             context::enter_runtime_with_seed(&handle.inner, false, &mut self.rng_seed, |_| {
@@ -260,7 +262,8 @@ impl<R: Scheduler> Core<R> {
             })
         });
         self.local_ready = local_ready;
-        self.driver_fresh = max_tasks == 0 && self.has_ready_tasks();
+        self.driver_fresh
+            .store(max_tasks == 0 && self.has_ready_tasks(), Relaxed);
         ran
     }
 
@@ -273,7 +276,7 @@ impl<R: Scheduler> Core<R> {
                     .current_thread()
                     .park(handle.inner.as_current_thread(), timeout)
             });
-        self.driver_fresh = self.has_ready_tasks();
+        self.driver_fresh.store(self.has_ready_tasks(), Relaxed);
     }
 
     /// Whether tasks are queued. An `Unparker::unpark` is work for
@@ -286,6 +289,10 @@ impl<R: Scheduler> Core<R> {
         let handle = self.handle();
         let driver = handle.inner.driver();
         handle.inner.as_current_thread().end_host_busy();
+        // The host may wait from here, and a host watching the reactor's
+        // descriptor takes its edge with that wait: whatever a turn left
+        // ready, the tick after this one turns the driver.
+        self.driver_fresh.store(false, Relaxed);
         if self.local_ready
             || handle.inner.as_current_thread().has_remote_work()
             || driver.has_io_backlog()
@@ -347,8 +354,10 @@ macro_rules! event_loop_methods {
         /// Polls the I/O driver without blocking, then polls up to
         /// `max_tasks` ready tasks. Returns the number of tasks polled.
         /// The driver is not polled straight after a [`park`](Self::park)
-        /// or a zero-task tick that left tasks ready: this tick runs those.
-        /// `max_tasks == 0` always polls the driver, and runs no tasks.
+        /// or a zero-task tick that left tasks ready, unless
+        /// [`next_sleep`](Self::next_sleep) was called in between: this
+        /// tick runs those. `max_tasks == 0` always polls the driver, and
+        /// runs no tasks.
         ///
         /// Call this on a wakeup or when [`next_sleep`](Self::next_sleep) has
         /// elapsed, and again while `next_sleep` is `Some(ZERO)`. A wakeup
