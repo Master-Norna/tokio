@@ -179,6 +179,12 @@ impl CoreGuard<'_> {
             // The driver's turn: I/O readiness and due timers, ahead of the
             // batch that consumes what they wake.
             let core = if poll {
+                // With nothing to run, a paused clock advances to the next
+                // timer, as a park would; the turn below then fires it.
+                #[cfg(all(feature = "time", feature = "test-util"))]
+                if !context.has_pending_work(&core) {
+                    handle.driver.auto_advance();
+                }
                 context.park_yield(core, handle)
             } else {
                 core

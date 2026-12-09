@@ -136,6 +136,31 @@ impl Handle {
             &self.clock
         }
 
+        cfg_event_loop! {
+            /// Whether a tick would auto-advance a paused clock to the next
+            /// timer.
+            #[cfg(feature = "test-util")]
+            pub(crate) fn can_auto_advance(&self) -> bool {
+                self.time.is_some()
+                    && matches!(self.clock.state(), crate::time::ClockState::Paused)
+            }
+
+            /// Advances a paused clock to the next timer, as a park with
+            /// nothing to run would, without the park's wait. A wakeup since
+            /// the last turn holds it back, as it does the park's.
+            #[cfg(feature = "test-util")]
+            pub(crate) fn auto_advance(&self) {
+                if !self.can_auto_advance() || self.time().did_wake() {
+                    return;
+                }
+                if let Some(duration) = self.time().next_timeout(&self.clock) {
+                    if let Err(msg) = self.clock.advance(duration) {
+                        panic!("{}", msg);
+                    }
+                }
+            }
+        }
+
         #[cfg(test)]
         pub(crate) fn now(&self) -> u64 {
            self.time().time_source().deadline_to_tick(self.clock.now())

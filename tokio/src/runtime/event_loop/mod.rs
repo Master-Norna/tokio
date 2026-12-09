@@ -294,7 +294,14 @@ impl<R: Scheduler> Core<R> {
         }
         #[cfg(feature = "time")]
         {
-            driver.time.as_ref()?.next_timeout(&driver.clock)
+            let next = driver.time.as_ref()?.next_timeout(&driver.clock)?;
+            // A tick advances a paused clock to the timer, so the host need
+            // not wait for it in real time.
+            #[cfg(feature = "test-util")]
+            if driver.can_auto_advance() {
+                return Some(Duration::ZERO);
+            }
+            Some(next)
         }
         #[cfg(not(feature = "time"))]
         {
@@ -356,6 +363,10 @@ macro_rules! event_loop_methods {
         /// registration), so a tick that polls nothing is normal, and a tick
         /// without a wakeup is harmless.
         ///
+        /// With the clock paused and nothing to run, the tick first advances
+        /// the clock to the next timer, `tick(0)` included: a host need not
+        /// wait it out in real time.
+        ///
         /// # Panics
         ///
         /// Panics if called from within a runtime, including from one of this
@@ -373,7 +384,9 @@ macro_rules! event_loop_methods {
         ///
         /// * `Some(ZERO)`: work is ready now, an [`Unparker`] woke the loop
         ///   since the last tick or park, or the driver has more events than
-        ///   its last poll took; tick again.
+        ///   its last poll took; tick again. With the clock paused, also
+        ///   while a timer is pending: the tick advances the clock to it,
+        ///   unless a [`spawn_blocking`] task holds the advance back.
         /// * `Some(d)`: nothing until a timer fires in `d`, unless woken.
         /// * `None`: nothing scheduled; wait for a wakeup.
         ///
@@ -394,6 +407,7 @@ macro_rules! event_loop_methods {
         /// waiting.
         ///
         /// [`on_work_available`]: crate::runtime::Builder::on_work_available
+        /// [`spawn_blocking`]: crate::task::spawn_blocking
         pub fn next_sleep(&self) -> Option<Duration> {
             self.core.next_sleep()
         }
